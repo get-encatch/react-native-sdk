@@ -357,7 +357,7 @@ export const EncatchInlineForm: React.FC<EncatchInlineFormProps> = ({
           },
         ]}
       >
-        <WebView
+        <WebView<object>
           ref={bridge.webViewRef}
           key={bridge.webViewInstanceKey}
           source={{ uri: bridge.webViewUrl }}

@@ -709,7 +709,7 @@ const EncatchWebViewInner: React.FC = () => {
 
   const popupChrome = (
     <>
-      <WebView
+      <WebView<object>
         ref={bridge.webViewRef}
         key={bridge.webViewInstanceKey}
         source={{ uri: bridge.webViewUrl }}
@@ -733,6 +733,13 @@ const EncatchWebViewInner: React.FC = () => {
         allowsInlineMediaPlayback
         mediaPlaybackRequiresUserAction={false}
         mediaCapturePermissionGrantType="grantIfSameHostElsePrompt"
+        // iOS: the popup already sits above the keyboard (KeyboardAvoidingView
+        // below, sized on keyboardDidShow). Without this, WKWebView also reacts
+        // to the keyboard: it measures the keyboard's overlap before the popup
+        // is lifted and adds that much scroll room at the bottom, an empty band
+        // below the survey. Needs react-native-webview 13.17.0+; older versions
+        // ignore the prop. Read once at mount. Android ignores it.
+        removeIosKeyboardObserver
         style={{ flex: 1, backgroundColor: popupBgColor, ...borderRadii }}
         containerStyle={{ flex: 1, backgroundColor: popupBgColor, ...borderRadii }}
         onError={(e) => console.warn('[EncatchWebView] Load error:', e.nativeEvent)}
