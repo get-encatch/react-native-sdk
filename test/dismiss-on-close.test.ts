@@ -117,6 +117,8 @@ async function setup(server: InstalledMock, opts: { view: 'inline' | 'modal'; us
     appEventPayloads,
     dismissedEvents,
     dismissRequests: () => server.of('dismiss-form'),
+    /** The survey's WebView on screen, if any. */
+    webView: () => root.root.findAllByType(l.WebView)[0],
     finish: async () => {
       l.Encatch.stop();
       await l.act(async () => root.unmount());
@@ -333,6 +335,28 @@ describe('form ids on survey events when the page sends none', () => {
     await r.page('form:started', {}, 'page-form-id');
 
     expect(r.appEventPayloads.find((e) => e.type === 'form:started')?.formId).toBe('page-form-id');
+    await r.finish();
+  });
+});
+
+describe('the survey WebView and the iOS keyboard', () => {
+  // The modal lifts itself above the keyboard; WKWebView must not also add scroll
+  // room for it (an empty band below the survey). react-native-webview#3948.
+  it('modal: the WebView does not react to the keyboard on its own', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const r = await setup(server, { view: 'modal' });
+    await r.show();
+    expect(r.webView().props.removeIosKeyboardObserver).toBe(true);
+    await r.finish();
+  });
+
+  // The inline form does not lift itself: the app's own screen handles the keyboard,
+  // so WKWebView keeps its default handling.
+  it('inline: the WebView keeps its default keyboard handling', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const r = await setup(server, { view: 'inline' });
+    await r.show();
+    expect(r.webView().props.removeIosKeyboardObserver).toBeUndefined();
     await r.finish();
   });
 });

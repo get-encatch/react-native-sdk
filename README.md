@@ -31,6 +31,30 @@ Production defaults (override via `EncatchConfig` when needed):
 
 These are exported as `DEFAULT_API_BASE_URL` and `DEFAULT_WEB_HOST` from the package.
 
+## react-native-webview version
+
+The SDK works with `react-native-webview` 13.12.0 or later. On iOS, use **13.17.0 or later**. With an older version, a survey shown as a popup can scroll into an empty band below its end while the keyboard is open for a text answer. From 13.17.0, the SDK stops the web view from also moving for the keyboard, because the popup already moves above it.
+
+The fix is in react-native-webview's native code, so it needs a new build of your app: after upgrading, run `pod install` and rebuild. An over-the-air JavaScript update does not deliver it, and Expo Go keeps its own built-in version.
+
+**Expo:** Expo SDK 55 installs 13.16.0 by default. Pin the newer version:
+
+```bash
+npx expo install react-native-webview@13.17.0
+```
+
+`npx expo install --check` and `expo-doctor` will then report it as a version mismatch, and `--fix` would put 13.16.0 back. To keep 13.17.0, exclude it from that check in `package.json`:
+
+```json
+{
+  "expo": {
+    "install": {
+      "exclude": ["react-native-webview"]
+    }
+  }
+}
+```
+
 ## Camera and microphone permissions
 
 The SDK never asks for camera or microphone access by itself. The system prompt appears only when a form question needs it (for example a photo, video or audio answer), the first time that question is used. Your app controls this through the permissions it declares:

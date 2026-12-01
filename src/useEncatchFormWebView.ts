@@ -68,7 +68,7 @@ export interface UseEncatchFormWebViewOptions {
 // ============================================================================
 
 export interface UseEncatchFormWebViewResult {
-  webViewRef: React.RefObject<WebView | null>;
+  webViewRef: React.RefObject<FormWebView | null>;
   formPayload: ShowFormPayload | null;
   setFormPayload: React.Dispatch<React.SetStateAction<ShowFormPayload | null>>;
   webViewReady: boolean;
@@ -89,12 +89,21 @@ export interface UseEncatchFormWebViewResult {
 // Hook
 // ============================================================================
 
+/**
+ * The form's `<WebView>`, with its props type parameter spelled out.
+ * react-native-webview 13.16.2, 13.17.0 and 14.x declare
+ * `class WebView<P = undefined>`, so a bare `WebView` has props
+ * `WebViewProps & undefined`, which is `never`. `object` type-checks with
+ * those and with the versions whose default is `{}` (13.12–13.16.1, 16.x, 17.x).
+ */
+export type FormWebView = WebView<object>;
+
 export function useEncatchFormWebView(
   options: UseEncatchFormWebViewOptions
 ): UseEncatchFormWebViewResult {
   const { logTag, onClose, onHeightChange, onForceFullHeight, onReady, presentation } = options;
 
-  const webViewRef = useRef<WebView | null>(null);
+  const webViewRef = useRef<FormWebView | null>(null);
   const [formPayload, setFormPayload] = useState<ShowFormPayload | null>(null);
   const [webViewReady, setWebViewReady] = useState(false);
   const [webViewInstanceKey, setWebViewInstanceKey] = useState(0);
