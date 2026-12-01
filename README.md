@@ -33,9 +33,15 @@ These are exported as `DEFAULT_API_BASE_URL` and `DEFAULT_WEB_HOST` from the pac
 
 ## react-native-webview version
 
-The SDK works with `react-native-webview` 13.12.0 or later. On iOS, use **13.17.0 or later**. With an older version, a survey shown as a popup can scroll into an empty band below its end while the keyboard is open for a text answer. From 13.17.0, the SDK stops the web view from also moving for the keyboard, because the popup already moves above it.
+The SDK needs `react-native-webview` **13.14.1 or later**, and we recommend **13.17.0 or later**.
 
-The fix is in react-native-webview's native code, so it needs a new build of your app: after upgrading, run `pod install` and rebuild. An over-the-air JavaScript update does not deliver it, and Expo Go keeps its own built-in version.
+| react-native-webview | What you get |
+|---|---|
+| older than 13.14.1 | Not supported. On React Native 0.77 and later the survey opens blank on iOS, and before 13.13.0 the Android app does not build. |
+| 13.14.1 – 13.16.x | Works. On iOS, a survey shown as a popup can scroll into an empty band below its end while the keyboard is open for a text answer. |
+| 13.17.0 or later | Works, without the empty band: the SDK stops the web view from also moving for the keyboard, because the popup already moves above it. |
+
+Both fixes are in react-native-webview's native code, so upgrading needs a new build of your app: after upgrading, run `pod install` and rebuild. An over-the-air JavaScript update does not deliver them, and Expo Go keeps its own built-in version.
 
 **Expo:** Expo SDK 55 installs 13.16.0 by default. Pin the newer version:
 

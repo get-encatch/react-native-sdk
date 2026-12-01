@@ -94,7 +94,7 @@ export interface UseEncatchFormWebViewResult {
  * react-native-webview 13.16.2, 13.17.0 and 14.x declare
  * `class WebView<P = undefined>`, so a bare `WebView` has props
  * `WebViewProps & undefined`, which is `never`. `object` type-checks with
- * those and with the versions whose default is `{}` (13.12–13.16.1, 16.x, 17.x).
+ * those and with the versions whose default is `{}` (13.14.1–13.16.1, 16.x, 17.x).
  */
 export type FormWebView = WebView<object>;
 
