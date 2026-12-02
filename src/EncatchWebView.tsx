@@ -41,8 +41,17 @@ import {
   initialWindowMetrics,
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
-import { WebView } from 'react-native-webview';
+import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import { Encatch, _internalEmitter } from './encatch';
+import {
+  ANDROID_VIEWPORT_REPORT_SCRIPT,
+  REQUEST_VIEWPORT_REPORT_SCRIPT,
+  androidKeyboardHeight,
+  isKeyboardHeightSuspect,
+  measureKeyboardLift,
+  parseViewportReport,
+  type ViewportReport,
+} from './android-keyboard-overlap';
 import { useEncatchFormWebView } from './useEncatchFormWebView';
 import {
   getPositionLayout,
@@ -94,8 +103,29 @@ const EncatchWebViewInner: React.FC = () => {
   // Keyboard visibility and height
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const keyboardHeightRef = useRef(0);
+  keyboardHeightRef.current = keyboardHeight;
   const isKeyboardVisibleRef = useRef(false);
   isKeyboardVisibleRef.current = isKeyboardVisible;
+  // Android: how far above the window's bottom the keyboard's top really is
+  // (dp), measured from the survey page's visual viewport; 0 = not measured.
+  // Only measured when React Native's height is implausibly small, and then
+  // raises the lift (see android-keyboard-overlap.ts). Reset whenever the
+  // keyboard shows or hides.
+  const [measuredKeyboardLift, setMeasuredKeyboardLift] = useState(0);
+  const measuredKeyboardLiftRef = useRef(0);
+  // When the popup's lift last changed; a viewport report from just before
+  // that describes where the popup used to be.
+  const liftChangedAtRef = useRef(0);
+  // The report behind the last raise: the same numbers again mean the page
+  // hasn't caught up with the move yet, not that the keyboard is taller.
+  const lastRaiseReportRef = useRef<ViewportReport | null>(null);
+  const overlayRef = useRef<View>(null);
+  const webViewBoxRef = useRef<View>(null);
+  const viewportRequestTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  // Bumped when the keyboard shows or hides and when the screen turns, so a
+  // measurement still in flight from before is dropped.
+  const keyboardGenerationRef = useRef(0);
 
   // Measured height of the Modal's root overlay, plus the tallest value seen
   // for the current window size. If the overlay shrinks while the keyboard is
@@ -427,10 +457,18 @@ const EncatchWebViewInner: React.FC = () => {
   // height to know how much room is actually left above it. (When Android does
   // resize the window anyway, the overlay shrinks by the same amount, so this
   // budget is still correct — only the lift offset below must be skipped.)
+  //
+  // On Android, React Native's keyboard height can be too small (measured
+  // while the keyboard was still sliding in); the survey page's measurement
+  // then takes over. It only ever raises the height.
+  const effectiveKeyboardHeight =
+    Platform.OS === 'android' && isKeyboardVisible
+      ? androidKeyboardHeight(keyboardHeight, measuredKeyboardLift, insets.bottom)
+      : keyboardHeight;
   const usableHeight = useMemo(() => {
-    const h = isKeyboardVisible ? usableHeightFull - keyboardHeight : usableHeightFull;
+    const h = isKeyboardVisible ? usableHeightFull - effectiveKeyboardHeight : usableHeightFull;
     return Math.max(h, 100);
-  }, [isKeyboardVisible, usableHeightFull, keyboardHeight]);
+  }, [isKeyboardVisible, usableHeightFull, effectiveKeyboardHeight]);
 
   // The popup's target height is maxHeightFraction of the FULL screen (not of
   // the keyboard-reduced space) — so it keeps the same absolute size it had
@@ -469,6 +507,12 @@ const EncatchWebViewInner: React.FC = () => {
       setScreenWidth(window.width);
       setScreenHeight(window.height);
       overlayBaselineHeightRef.current = 0;
+      // A lift measured in the old orientation doesn't apply; it's measured
+      // again below once the new layout is in place.
+      keyboardGenerationRef.current += 1;
+      measuredKeyboardLiftRef.current = 0;
+      lastRaiseReportRef.current = null;
+      setMeasuredKeyboardLift(0);
     });
     return () => sub.remove();
   }, []);
@@ -477,6 +521,100 @@ const EncatchWebViewInner: React.FC = () => {
   // Keyboard visibility tracking
   // ============================================================================
 
+  // Android: asks the survey page for a viewport report after `delays` ms
+  // each. Replaces the pending requests unless `append` is set. Does nothing
+  // while no survey is on screen.
+  const requestViewportReports = useCallback(
+    (delays: number[], append = false) => {
+      if (Platform.OS !== 'android' || !bridge.webViewRef.current) return;
+      if (!append) {
+        for (const t of viewportRequestTimersRef.current) clearTimeout(t);
+        viewportRequestTimersRef.current = [];
+      }
+      for (const ms of delays) {
+        viewportRequestTimersRef.current.push(
+          setTimeout(() => {
+            bridge.webViewRef.current?.injectJavaScript(REQUEST_VIEWPORT_REPORT_SCRIPT);
+          }, ms)
+        );
+      }
+    },
+    [bridge.webViewRef]
+  );
+
+  useEffect(
+    () => () => {
+      for (const t of viewportRequestTimersRef.current) clearTimeout(t);
+    },
+    []
+  );
+
+  // Android: turns a viewport report from the survey page into the keyboard's
+  // real top edge, and lifts the popup further if React Native's keyboard
+  // height left the keyboard covering part of it.
+  const applyViewportReport = useCallback(
+    (report: ViewportReport) => {
+      if (Platform.OS !== 'android' || !isKeyboardVisibleRef.current) return;
+      if (!isKeyboardHeightSuspect(keyboardHeightRef.current)) return;
+      // A report from just after the popup moved may describe where it used
+      // to be; measured against where it is now, it would over-lift. Ask again
+      // once it has settled.
+      const sinceLiftChange = Date.now() - liftChangedAtRef.current;
+      if (sinceLiftChange < 300) {
+        requestViewportReports([350 - sinceLiftChange], true);
+        return;
+      }
+      const last = lastRaiseReportRef.current;
+      if (last && last.layoutHeight === report.layoutHeight && last.viewportHeight === report.viewportHeight) {
+        return;
+      }
+      const overlay = overlayRef.current;
+      const box = webViewBoxRef.current;
+      if (!overlay || !box) return;
+      const generation = keyboardGenerationRef.current;
+      // Both measured the same way, so any offset in measureInWindow (on the
+      // old architecture it leaves out the status bar) cancels out.
+      overlay.measureInWindow((_ox, overlayTop, _ow, windowHeight) => {
+        box.measureInWindow((_x, boxTop, _w, viewHeight) => {
+          // The keyboard showed or hid, or the screen turned, while measuring:
+          // these numbers are about a layout that is gone.
+          if (generation !== keyboardGenerationRef.current) return;
+          if (!isKeyboardVisibleRef.current || !isKeyboardHeightSuspect(keyboardHeightRef.current)) return;
+          const viewTop = boxTop - overlayTop;
+          const lift = measureKeyboardLift(report, windowHeight, viewTop, viewHeight);
+          traceFormResize(Encatch.debugMode, 'EncatchWebView', 'keyboard-measured', {
+            ...report,
+            viewTop,
+            viewHeight,
+            windowHeight,
+            lift,
+          });
+          if (lift === null || lift <= measuredKeyboardLiftRef.current + 1) return;
+          measuredKeyboardLiftRef.current = lift;
+          lastRaiseReportRef.current = report;
+          liftChangedAtRef.current = Date.now();
+          setMeasuredKeyboardLift(lift);
+          // Check again once the popup has moved, in case it still isn't enough.
+          requestViewportReports([400]);
+        });
+      });
+    },
+    [requestViewportReports]
+  );
+
+  const handleWebViewMessage = useCallback(
+    (event: WebViewMessageEvent) => {
+      // Only Android injects the reporting script.
+      const report = Platform.OS === 'android' ? parseViewportReport(event.nativeEvent.data) : null;
+      if (report) {
+        applyViewportReport(report);
+        return Promise.resolve();
+      }
+      return bridge.handleWebViewMessage(event);
+    },
+    [applyViewportReport, bridge.handleWebViewMessage]
+  );
+
   useEffect(() => {
     const show = Keyboard.addListener('keyboardDidShow', (e) => {
       traceFormResize(Encatch.debugMode, 'EncatchWebView', 'keyboard-show', {
@@ -484,10 +622,22 @@ const EncatchWebViewInner: React.FC = () => {
         screenHeight,
         platform: Platform.OS,
       });
+      keyboardGenerationRef.current += 1;
+      for (const t of viewportRequestTimersRef.current) clearTimeout(t);
+      viewportRequestTimersRef.current = [];
+      keyboardHeightRef.current = e.endCoordinates.height;
       setKeyboardHeight(e.endCoordinates.height);
       setIsKeyboardVisible(true);
+      measuredKeyboardLiftRef.current = 0;
+      lastRaiseReportRef.current = null;
+      setMeasuredKeyboardLift(0);
+      liftChangedAtRef.current = Date.now();
       if (Platform.OS === 'ios') {
         startKeyboardSettle(250);
+      } else if (isKeyboardHeightSuspect(e.endCoordinates.height)) {
+        // Measured while the keyboard was still sliding in: check where it
+        // ended up.
+        requestViewportReports([400, 900]);
       }
     });
     const hide = Keyboard.addListener('keyboardDidHide', () => {
@@ -495,8 +645,15 @@ const EncatchWebViewInner: React.FC = () => {
         screenHeight,
         platform: Platform.OS,
       });
+      keyboardGenerationRef.current += 1;
+      for (const t of viewportRequestTimersRef.current) clearTimeout(t);
+      viewportRequestTimersRef.current = [];
+      keyboardHeightRef.current = 0;
       setKeyboardHeight(0);
       setIsKeyboardVisible(false);
+      measuredKeyboardLiftRef.current = 0;
+      lastRaiseReportRef.current = null;
+      setMeasuredKeyboardLift(0);
       startKeyboardSettle(350);
       traceFormResize(Encatch.debugMode, 'EncatchWebView', 'keyboard-settle', {
         settleMs: 350,
@@ -506,7 +663,21 @@ const EncatchWebViewInner: React.FC = () => {
       show.remove();
       hide.remove();
     };
-  }, [screenHeight, startKeyboardSettle]);
+  }, [screenHeight, startKeyboardSettle, requestViewportReports]);
+
+  // Android: also measure when the screen turns, and when a survey finishes
+  // loading while the keyboard is already up (no keyboard event comes then).
+  // Not before the popup's entrance spring (about a second) has settled: a
+  // card still sliding in would be measured in the wrong place.
+  useEffect(() => {
+    if (
+      isKeyboardVisibleRef.current &&
+      isKeyboardHeightSuspect(keyboardHeightRef.current) &&
+      bridge.webViewReady
+    ) {
+      requestViewportReports([1000, 1500]);
+    }
+  }, [screenWidth, screenHeight, bridge.webViewReady, requestViewportReports]);
 
   // ============================================================================
   // Internal emitter listeners — modal only, filter inline events
@@ -644,7 +815,7 @@ const EncatchWebViewInner: React.FC = () => {
     isKeyboardVisible && keyboardHeight > 0 && overlayShrink >= keyboardHeight * 0.5;
   const androidKeyboardOffset =
     Platform.OS === 'android' && isKeyboardVisible && !modalWindowResizedForKeyboard
-      ? keyboardHeight + insets.bottom
+      ? effectiveKeyboardHeight + insets.bottom
       : 0;
 
   const handleOverlayLayout = useCallback((e: LayoutChangeEvent) => {
@@ -709,42 +880,47 @@ const EncatchWebViewInner: React.FC = () => {
 
   const popupChrome = (
     <>
-      <WebView<object>
-        ref={bridge.webViewRef}
-        key={bridge.webViewInstanceKey}
-        source={{ uri: bridge.webViewUrl }}
-        onMessage={bridge.handleWebViewMessage}
-        onShouldStartLoadWithRequest={bridge.handleShouldStartLoad}
-        onLoad={() => {
-          setTimeout(() => {
-            if (!bridge.webViewReadyRef.current) {
-              console.log('[EncatchWebView] form:ready not received after load - triggering fallback');
-              bridge.handleFormReady();
-            }
-          }, 300);
-        }}
-        javaScriptEnabled
-        domStorageEnabled
-        mixedContentMode="compatibility"
-        scrollEnabled
-        bounces={false}
-        showsHorizontalScrollIndicator={false}
-        showsVerticalScrollIndicator={false}
-        allowsInlineMediaPlayback
-        mediaPlaybackRequiresUserAction={false}
-        mediaCapturePermissionGrantType="grantIfSameHostElsePrompt"
-        // iOS: the popup already sits above the keyboard (KeyboardAvoidingView
-        // below, sized on keyboardDidShow). Without this, WKWebView also reacts
-        // to the keyboard: it measures the keyboard's overlap before the popup
-        // is lifted and adds that much scroll room at the bottom, an empty band
-        // below the survey. Needs react-native-webview 13.17.0+; older versions
-        // ignore the prop. Read once at mount. Android ignores it.
-        removeIosKeyboardObserver
-        style={{ flex: 1, backgroundColor: popupBgColor, ...borderRadii }}
-        containerStyle={{ flex: 1, backgroundColor: popupBgColor, ...borderRadii }}
-        onError={(e) => console.warn('[EncatchWebView] Load error:', e.nativeEvent)}
-        onHttpError={(e) => console.warn('[EncatchWebView] HTTP error:', e.nativeEvent.statusCode, e.nativeEvent.url)}
-      />
+      {/* The box is measured on screen to place the keyboard's top edge
+          (Android, see applyViewportReport); the web view fills it. */}
+      <View ref={webViewBoxRef} collapsable={false} style={{ flex: 1 }}>
+        <WebView<object>
+          ref={bridge.webViewRef}
+          key={bridge.webViewInstanceKey}
+          source={{ uri: bridge.webViewUrl }}
+          onMessage={handleWebViewMessage}
+          injectedJavaScript={Platform.OS === 'android' ? ANDROID_VIEWPORT_REPORT_SCRIPT : undefined}
+          onShouldStartLoadWithRequest={bridge.handleShouldStartLoad}
+          onLoad={() => {
+            setTimeout(() => {
+              if (!bridge.webViewReadyRef.current) {
+                console.log('[EncatchWebView] form:ready not received after load - triggering fallback');
+                bridge.handleFormReady();
+              }
+            }, 300);
+          }}
+          javaScriptEnabled
+          domStorageEnabled
+          mixedContentMode="compatibility"
+          scrollEnabled
+          bounces={false}
+          showsHorizontalScrollIndicator={false}
+          showsVerticalScrollIndicator={false}
+          allowsInlineMediaPlayback
+          mediaPlaybackRequiresUserAction={false}
+          mediaCapturePermissionGrantType="grantIfSameHostElsePrompt"
+          // iOS: the popup already sits above the keyboard (KeyboardAvoidingView
+          // below, sized on keyboardDidShow). Without this, WKWebView also reacts
+          // to the keyboard: it measures the keyboard's overlap before the popup
+          // is lifted and adds that much scroll room at the bottom, an empty band
+          // below the survey. Needs react-native-webview 13.17.0+; older versions
+          // ignore the prop. Read once at mount. Android ignores it.
+          removeIosKeyboardObserver
+          style={{ flex: 1, backgroundColor: popupBgColor, ...borderRadii }}
+          containerStyle={{ flex: 1, backgroundColor: popupBgColor, ...borderRadii }}
+          onError={(e) => console.warn('[EncatchWebView] Load error:', e.nativeEvent)}
+          onHttpError={(e) => console.warn('[EncatchWebView] HTTP error:', e.nativeEvent.statusCode, e.nativeEvent.url)}
+        />
+      </View>
       {!bridge.webViewReady && (
         <View pointerEvents="auto" style={StyleSheet.absoluteFillObject}>
           <FormWebViewSkeleton backgroundColor={popupBgColor} activeMode={activeMode} />
@@ -776,6 +952,7 @@ const EncatchWebViewInner: React.FC = () => {
     >
       <SafeAreaProvider initialMetrics={initialWindowMetrics}>
         <Animated.View
+        ref={overlayRef}
         style={[styles.overlay, { opacity: fadeAnim }]}
         onLayout={handleOverlayLayout}
         // Always capture touches while the modal is open (RN cannot pass through like web).

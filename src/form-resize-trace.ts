@@ -8,7 +8,8 @@ export type FormResizeTraceEvent =
   | 'resize-skipped'
   | 'keyboard-show'
   | 'keyboard-hide'
-  | 'keyboard-settle';
+  | 'keyboard-settle'
+  | 'keyboard-measured';
 
 export function traceFormResize(
   enabled: boolean,

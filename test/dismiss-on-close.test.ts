@@ -43,13 +43,20 @@ async function load() {
   const { EncatchInlineForm } = await import('../src/EncatchInlineForm');
   const { EncatchWebView } = await import('../src/EncatchWebView');
   const { Encatch } = await import('../src/encatch');
-  const { WebView } = await import('react-native-webview');
-  return { create, act, EncatchInlineForm, EncatchWebView, Encatch, WebView };
+  const WebViewModule = await import('react-native-webview');
+  const { WebView } = WebViewModule;
+  const ReactNative = await import('react-native');
+  return { create, act, EncatchInlineForm, EncatchWebView, Encatch, WebView, WebViewModule, ReactNative };
 }
 
 /** Renders a form view, optionally identifies a user, and returns helpers to drive the survey page. */
-async function setup(server: InstalledMock, opts: { view: 'inline' | 'modal'; user?: string }) {
+async function setup(
+  server: InstalledMock,
+  opts: { view: 'inline' | 'modal'; user?: string; platform?: 'ios' | 'android' }
+) {
   const l = await load();
+  // The react-native stub is re-created by load(); its Platform.OS starts as 'ios'.
+  if (opts.platform) (l.ReactNative.Platform as { OS: string }).OS = opts.platform;
   await l.Encatch.init(DEFAULT_API_KEY, { apiBaseUrl: 'http://mock.local', appPackageId: 'com.example.test' });
   const appEvents: string[] = [];
   const appEventPayloads: Array<{ type: string; formId?: string }> = [];
@@ -119,6 +126,11 @@ async function setup(server: InstalledMock, opts: { view: 'inline' | 'modal'; us
     dismissRequests: () => server.of('dismiss-form'),
     /** The survey's WebView on screen, if any. */
     webView: () => root.root.findAllByType(l.WebView)[0],
+    /** The modal's bottom padding: how far it is lifted above the window's bottom. */
+    lift: () =>
+      root.root
+        .findAll((n: any) => typeof n.props.style?.paddingBottom === 'number' && n.props.style?.justifyContent !== undefined)[0]
+        ?.props.style.paddingBottom,
     finish: async () => {
       l.Encatch.stop();
       await l.act(async () => root.unmount());
@@ -357,6 +369,228 @@ describe('the survey WebView and the iOS keyboard', () => {
     const r = await setup(server, { view: 'inline' });
     await r.show();
     expect(r.webView().props.removeIosKeyboardObserver).toBeUndefined();
+    await r.finish();
+  });
+});
+
+describe('the survey WebView and the Android keyboard', () => {
+  // React Native can report the keyboard too short on Android; the modal asks the
+  // survey page for its visual viewport to see where the keyboard really is.
+  it('android modal: injects the viewport report script', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const r = await setup(server, { view: 'modal', platform: 'android' });
+    await r.show();
+    const { ANDROID_VIEWPORT_REPORT_SCRIPT } = await import('../src/android-keyboard-overlap');
+    expect(r.webView().props.injectedJavaScript).toBe(ANDROID_VIEWPORT_REPORT_SCRIPT);
+    await r.finish();
+  });
+
+  it('ios modal: no viewport report script', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const r = await setup(server, { view: 'modal' });
+    await r.show();
+    expect(r.webView().props.injectedJavaScript).toBeUndefined();
+    await r.finish();
+  });
+
+  // The Android 13 case: React Native says the keyboard is 24 tall, but the page
+  // sees it covering all but 71.6 of its 360. Numbers from that device's log.
+  const report = (viewportHeight: number) =>
+    JSON.stringify({ type: 'sdk:viewport', data: { layoutHeight: 360, viewportHeight, scale: 1 } });
+  const androidModal = async (server: InstalledMock) => {
+    const r = await setup(server, { view: 'modal', platform: 'android' });
+    await r.show();
+    const rn = r.ReactNative as any;
+    // The overlay is the whole window; the web view's box sits at 506.
+    rn.__setMeasureInWindow((props: Record<string, unknown>) =>
+      props.collapsable === false ? [0, 506.28570556640625, 411, 360] : [0, 0, 411, 914.2857055664062]
+    );
+    const injected = (r.WebViewModule as any).__injected as string[];
+    const sendReport = async (viewportHeight: number) => {
+      await r.act(async () => {
+        await r.webView().props.onMessage({ nativeEvent: { data: report(viewportHeight) } });
+      });
+    };
+    const keyboard = async (type: 'keyboardDidShow' | 'keyboardDidHide', height = 0) => {
+      await r.act(async () => rn.__emitKeyboard(type, height));
+    };
+    return { r, injected, sendReport, keyboard };
+  };
+
+  it('android: lifts the popup to the measured keyboard when React Native reports it too short', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const { r, injected, sendReport, keyboard } = await androidModal(server);
+    await keyboard('keyboardDidShow', 24);
+    expect(r.lift()).toBe(24);
+    // Asks the page where the keyboard ended up.
+    await r.settle(450);
+    expect(injected.filter((js) => js.includes('__encatchReportViewport()'))).toHaveLength(1);
+    await sendReport(71.61904907226562);
+    expect(r.lift()).toBeCloseTo(336.38, 1);
+    // Once lifted the page is fully visible: nothing changes.
+    await r.settle(350);
+    await sendReport(360);
+    expect(r.lift()).toBeCloseTo(336.38, 1);
+    // Hiding the keyboard drops it all.
+    await keyboard('keyboardDidHide');
+    expect(r.lift()).toBe(0);
+    await r.finish();
+  });
+
+  it('android: a report from just after the keyboard showed is not trusted; it asks again', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const { r, injected, sendReport, keyboard } = await androidModal(server);
+    await keyboard('keyboardDidShow', 24);
+    await sendReport(71.61904907226562);
+    expect(r.lift()).toBe(24);
+    await r.settle(400);
+    expect(injected.some((js) => js.includes('__encatchReportViewport()'))).toBe(true);
+    await r.finish();
+  });
+
+  it('android: the same report twice does not lift twice', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const { r, sendReport, keyboard } = await androidModal(server);
+    await keyboard('keyboardDidShow', 24);
+    await r.settle(350);
+    await sendReport(71.61904907226562);
+    const first = r.lift();
+    await r.settle(350);
+    // The page hasn't caught up with the move: same numbers.
+    await sendReport(71.61904907226562);
+    expect(r.lift()).toBe(first);
+    await r.finish();
+  });
+
+  // React Native subtracts the navigation bar from the keyboard's inset, so a
+  // keyboard measured early enough comes out at 0 rather than 24.
+  it('android: a keyboard reported as 0 tall is measured too', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const { r, injected, sendReport, keyboard } = await androidModal(server);
+    await keyboard('keyboardDidShow', 0);
+    await r.settle(450);
+    expect(injected.filter((js) => js.includes('__encatchReportViewport()'))).toHaveLength(1);
+    await sendReport(71.61904907226562);
+    expect(r.lift()).toBeCloseTo(336.38, 1);
+    await r.finish();
+  });
+
+  // measureInWindow answers a frame or more later on a device. If the keyboard
+  // closes and opens again (now reported right) in between, the old numbers
+  // must not lift the popup.
+  it('android: a measurement still in flight when the keyboard shows again is dropped', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const { r, sendReport, keyboard } = await androidModal(server);
+    const rn = r.ReactNative as any;
+    await keyboard('keyboardDidShow', 24);
+    await r.settle(350);
+    rn.__deferMeasureInWindow(true);
+    try {
+      await sendReport(71.61904907226562);
+      await keyboard('keyboardDidHide');
+      await keyboard('keyboardDidShow', 312.3809509277344);
+      await r.act(async () => rn.__flushMeasureInWindow());
+    } finally {
+      rn.__deferMeasureInWindow(false);
+    }
+    await r.settle(50);
+    expect(r.lift()).toBeCloseTo(312.38, 1);
+    await r.finish();
+  });
+
+  it('android: the same with a rotation in between', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const { r, sendReport, keyboard } = await androidModal(server);
+    const rn = r.ReactNative as any;
+    await keyboard('keyboardDidShow', 24);
+    await r.settle(350);
+    rn.__deferMeasureInWindow(true);
+    try {
+      await sendReport(71.61904907226562);
+      await r.act(async () => rn.__emitDimensions({ width: 914, height: 411 }));
+      await r.act(async () => rn.__flushMeasureInWindow());
+    } finally {
+      rn.__deferMeasureInWindow(false);
+    }
+    await r.settle(50);
+    expect(r.lift()).toBe(24);
+    await r.finish();
+  });
+
+  it('android: closing the keyboard cancels the pending requests to the page', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const { r, injected, keyboard } = await androidModal(server);
+    await keyboard('keyboardDidShow', 24);
+    await keyboard('keyboardDidHide');
+    await r.settle(1000);
+    expect(injected.filter((js) => js.includes('__encatchReportViewport()'))).toHaveLength(0);
+    await r.finish();
+  });
+
+  it('ios: a message shaped like a viewport report is left to the survey', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const r = await setup(server, { view: 'modal', user: 'alice' });
+    await r.show();
+    await r.act(async () => {
+      await r.webView().props.onMessage({
+        nativeEvent: {
+          data: JSON.stringify({ type: 'sdk:viewport', data: { layoutHeight: 360, viewportHeight: 72, scale: 1 } }),
+        },
+      });
+    });
+    await r.settle();
+    expect(r.lift()).toBe(0);
+    await r.page('form:close');
+    expect(r.webView()).toBeUndefined();
+    await r.finish();
+  });
+
+  // A plausible height from React Native is trusted over the page: the page's
+  // visual viewport can lag behind when the popup moves without changing size.
+  // Seen on Android 15 (Expo example): React Native said 312, the popup moved
+  // up to 60, and the page still reported 361 of 480 visible, which would have
+  // put the keyboard at 492 and the popup up against the status bar.
+  it('android: a plausible keyboard height is trusted; the page is not asked', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const { r, injected, keyboard } = await androidModal(server);
+    (r.ReactNative as any).__setMeasureInWindow((props: Record<string, unknown>) =>
+      props.collapsable === false ? [0, 60.571441650390625, 411, 480.7618713378906] : [0, 0, 411, 914.2857055664062]
+    );
+    await keyboard('keyboardDidShow', 312.3809509277344);
+    await r.settle(1000);
+    expect(injected.filter((js) => js.includes('__encatchReportViewport()'))).toHaveLength(0);
+    // Even a report the page sends by itself is ignored.
+    await r.act(async () => {
+      await r.webView().props.onMessage({
+        nativeEvent: {
+          data: JSON.stringify({ type: 'sdk:viewport', data: { layoutHeight: 480, viewportHeight: 361.1428527832031, scale: 1 } }),
+        },
+      });
+    });
+    await r.settle(50);
+    expect(r.lift()).toBeCloseTo(312.38, 1);
+    await r.finish();
+  });
+
+  // A viewport report is the SDK's own message: it is not survey traffic, raises
+  // no app event and sends no request, and the survey keeps working after it.
+  it('a viewport report is not treated as a survey message', async () => {
+    const server = installMock({ scenario: { latencyMs: 0 } });
+    const r = await setup(server, { view: 'modal', user: 'alice', platform: 'android' });
+    await r.show();
+    const before = { events: r.appEvents.length, requests: server.requests.length };
+    await r.act(async () => {
+      await r.webView().props.onMessage({
+        nativeEvent: {
+          data: JSON.stringify({ type: 'sdk:viewport', data: { layoutHeight: 360, viewportHeight: 72, scale: 1 } }),
+        },
+      });
+    });
+    await r.settle();
+    expect(r.appEvents.length).toBe(before.events);
+    expect(server.requests.length).toBe(before.requests);
+    await r.page('form:close');
+    expect(r.webView()).toBeUndefined();
     await r.finish();
   });
 });
